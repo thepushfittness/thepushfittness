@@ -28,6 +28,9 @@ export function hasLocalBackup() {
 
 export async function ensureServerSynced() {
   try {
+    const token = getAuthToken();
+    if (!token) return;
+
     const raw = localStorage.getItem(SNAPSHOT_STORAGE_KEY);
     if (!raw) return;
     const localSnapshot = JSON.parse(raw);
@@ -52,7 +55,10 @@ export async function ensureServerSynced() {
     if (shouldRestore) {
       await fetch(`${API_BASE}/system/restore`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify({ snapshot: localSnapshot, force: true })
       }).catch(() => null);
     }
@@ -272,12 +278,9 @@ export const api = {
     const raw = localStorage.getItem(SNAPSHOT_STORAGE_KEY);
     if (!raw) throw new Error('No local browser backup found.');
     const snapshot = JSON.parse(raw);
-    const res = await fetch(`${API_BASE}/system/restore`, {
+    return request('/system/restore', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ snapshot, force: true })
+      body: { snapshot, force: true }
     });
-    if (!res.ok) throw new Error('Failed to restore snapshot to server.');
-    return res.json();
   }
 };

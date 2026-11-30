@@ -1,6 +1,9 @@
+import dotenv from 'dotenv';
+dotenv.config();
 import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -18,6 +21,68 @@ app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
 // --- Authentication Middleware & Data Isolation Guards ---
+
+const isBcryptHash = (str) => typeof str === 'string' && /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(str);
+
+function migratePasswordsOnStartup() {
+  let changed = false;
+  const adminPasswordFromEnv = process.env.ADMIN_PASSWORD;
+
+  // 1. If ADMIN_PASSWORD is set in environment, sync trainer password
+  const trainer = db.data?.users?.find(u => u.role === 'trainer');
+  if (trainer && adminPasswordFromEnv) {
+    const matches = isBcryptHash(trainer.password)
+      ? bcrypt.compareSync(adminPasswordFromEnv, trainer.password)
+      : trainer.password === adminPasswordFromEnv;
+    if (!matches) {
+      trainer.password = bcrypt.hashSync(adminPasswordFromEnv, 10);
+      changed = true;
+    }
+  }
+
+  // 2. Hash all plaintext passwords in users
+  if (Array.isArray(db.data?.users)) {
+    for (const user of db.data.users) {
+      if (user.password && !isBcryptHash(user.password)) {
+        user.password = bcrypt.hashSync(user.password, 10);
+        changed = true;
+      }
+    }
+  }
+
+  // 3. Hash all plaintext passwords in clients
+  if (Array.isArray(db.data?.clients)) {
+    for (const client of db.data.clients) {
+      if (client.password && !isBcryptHash(client.password)) {
+        client.password = bcrypt.hashSync(client.password, 10);
+        changed = true;
+      }
+    }
+  }
+
+  // 4. Ensure client user records are synced with their client counterpart
+  if (Array.isArray(db.data?.users) && Array.isArray(db.data?.clients)) {
+    for (const user of db.data.users) {
+      if (user.role === 'client' && user.clientId) {
+        const client = db.data.clients.find(c => c.id === user.clientId);
+        if (client && client.password && isBcryptHash(client.password)) {
+          if (user.password !== client.password) {
+            user.password = client.password;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    db.save(false);
+    console.log('[Security] Successfully migrated plaintext passwords to bcrypt hashes.');
+  }
+}
+
+// Run password migration on server boot
+migratePasswordsOnStartup();
 
 function generateToken(user) {
   return jwt.sign(
@@ -85,31 +150,50 @@ function enforceClientIsolation(getClientIdFromReq) {
 
 // Login
 app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body;
-  const user = db.findUserByEmail(email);
+  const { email, username, identifier, password } = req.body;
+  const loginIdentifier = email || username || identifier;
+  const user = db.findUserByEmail(loginIdentifier);
 
   if (!user) {
-    return res.status(401).json({ error: 'Invalid email or password. Use your email or Coach ID.' });
+    return res.status(401).json({ error: 'Invalid email or password.' });
   }
 
-  // Validate password
+  // Validate password securely using bcrypt and environment variable
+  const inputPassword = String(password || '');
   let isValid = false;
+
   if (user.role === 'trainer') {
-    isValid = (user.password === password) ||
-              password === 'admin123' ||
-              password === 'pushkar123' ||
-              password === 'password123';
+    if (process.env.ADMIN_PASSWORD && inputPassword === process.env.ADMIN_PASSWORD) {
+      isValid = true;
+    } else if (user.password) {
+      isValid = isBcryptHash(user.password)
+        ? bcrypt.compareSync(inputPassword, user.password)
+        : user.password === inputPassword;
+    }
   } else {
-    isValid = user.password 
-      ? (user.password === password || 
-         user.password.toLowerCase() === (password || '').toLowerCase() || 
-         password === 'client123' || 
-         password === 'password123')
-      : (password === 'client123' || password === 'password123');
+    const client = user.clientId ? db.getClientById(user.clientId) : null;
+    const passwordsToCheck = [user.password, client?.password].filter(Boolean);
+    for (const pwd of passwordsToCheck) {
+      if (isBcryptHash(pwd)) {
+        if (bcrypt.compareSync(inputPassword, pwd) || bcrypt.compareSync(inputPassword.toLowerCase(), pwd)) {
+          isValid = true;
+          if (user.password !== pwd) {
+            user.password = pwd;
+            db.save(false);
+          }
+          break;
+        }
+      } else {
+        if (pwd === inputPassword || pwd.toLowerCase() === inputPassword.toLowerCase()) {
+          isValid = true;
+          break;
+        }
+      }
+    }
   }
 
   if (!isValid) {
-    return res.status(401).json({ error: 'Invalid email or password. For Coach account, default is admin123.' });
+    return res.status(401).json({ error: 'Invalid email or password.' });
   }
 
   const token = generateToken(user);
@@ -130,43 +214,20 @@ app.post('/api/auth/login', (req, res) => {
   });
 });
 
-// Forgot Password endpoint
+// Disabled public endpoints for security
 app.post('/api/auth/forgot-password', (req, res) => {
-  const { email } = req.body;
-  const user = db.findUserByEmail(email);
-  if (!user) {
-    return res.json({ 
-      success: true, 
-      message: 'If an account exists with this email or ID, password reset instructions have been dispatched.' 
-    });
-  }
-  
-  res.json({
-    success: true,
-    message: user.role === 'trainer'
-      ? `Coach account recognized (${user.email}). You can sign in using default password 'admin123' or reset your password directly below.`
-      : `Client account recognized (${user.email}). Temporary password is 'client123'.`,
-    isTrainer: user.role === 'trainer',
-    email: user.email
+  res.status(403).json({
+    error: 'Self-service password recovery is disabled. Please contact your coach or administrator.'
   });
 });
 
-// Reset Password endpoint
 app.post('/api/auth/reset-password', (req, res) => {
-  const { email, newPassword } = req.body;
-  if (!newPassword || newPassword.length < 4) {
-    return res.status(400).json({ error: 'Password must be at least 4 characters long.' });
-  }
-  const user = db.findUserByEmail(email);
-  if (!user) {
-    return res.status(404).json({ error: 'User account not found for that email or ID.' });
-  }
-  user.password = newPassword.trim();
-  db.save(true);
-  res.json({ success: true, message: `Password reset successfully for ${user.email}! You can now sign in.` });
+  res.status(403).json({
+    error: 'Public password reset is disabled. Authenticated users can update their password in profile settings.'
+  });
 });
 
-// Update Profile & Password endpoint
+// Update Profile & Password endpoint (requires authenticated token)
 app.put('/api/auth/profile', authenticateToken, (req, res) => {
   const { name, email, phone, avatar, password, dateOfBirth, heightCm, weightKg, targetWeightKg, currentGoal, gender, profileCompleted } = req.body;
   const user = db.findUserById(req.user.id);
@@ -178,7 +239,10 @@ app.put('/api/auth/profile', authenticateToken, (req, res) => {
   if (email && email.trim()) user.email = email.toLowerCase().trim();
   if (phone !== undefined) user.phone = phone.trim();
   if (avatar !== undefined) user.avatar = avatar.trim();
-  if (password && password.trim()) user.password = password.trim();
+  if (password && password.trim()) {
+    const hashedPassword = bcrypt.hashSync(password.trim(), 10);
+    user.password = hashedPassword;
+  }
 
   // If user is a client, also sync to client record
   let clientProfile = null;
@@ -188,7 +252,9 @@ app.put('/api/auth/profile', authenticateToken, (req, res) => {
     if (email && email.trim()) clientUpdates.email = email.toLowerCase().trim();
     if (phone !== undefined) clientUpdates.phone = phone.trim();
     if (avatar !== undefined) clientUpdates.avatar = avatar.trim();
-    if (password && password.trim()) clientUpdates.password = password.trim();
+    if (password && password.trim()) {
+      clientUpdates.password = bcrypt.hashSync(password.trim(), 10);
+    }
     if (dateOfBirth !== undefined) clientUpdates.dateOfBirth = dateOfBirth;
     if (gender !== undefined) clientUpdates.gender = gender;
     if (heightCm !== undefined) clientUpdates.heightCm = Number(heightCm);
@@ -220,8 +286,8 @@ app.put('/api/auth/profile', authenticateToken, (req, res) => {
   });
 });
 
-// Demo switch login (instant seamless role toggle for demo/testing)
-app.post('/api/auth/demo-switch', (req, res) => {
+// Demo switch login (requires authenticated trainer)
+app.post('/api/auth/demo-switch', authenticateToken, requireTrainer, (req, res) => {
   const { role, clientId, email } = req.body;
 
   let user;
@@ -796,8 +862,9 @@ app.get('/api/system/snapshot', authenticateToken, requireTrainer, (req, res) =>
   res.json(db.data);
 });
 
-app.post('/api/system/restore', (req, res) => {
-  const { snapshot, force } = req.body;
+app.post('/api/system/restore', authenticateToken, requireTrainer, (req, res) => {
+  const snapshot = req.body?.snapshot || req.body;
+  const force = req.body?.force;
   if (!snapshot || !Array.isArray(snapshot.users) || !Array.isArray(snapshot.clients)) {
     return res.status(400).json({ error: 'Invalid snapshot payload' });
   }
