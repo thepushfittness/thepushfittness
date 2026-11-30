@@ -3,6 +3,28 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { initialData } from './seedData.js';
 import { getSampleRosterData } from './sampleRoster.js';
+import pg from 'pg';
+const { Pool } = pg;
+
+export const COLLECTIONS = [
+  { key: 'users', table: 'users' },
+  { key: 'clients', table: 'clients' },
+  { key: 'workouts', table: 'workouts' },
+  { key: 'programs', table: 'programs' },
+  { key: 'sessions', table: 'sessions' },
+  { key: 'payments', table: 'payments' },
+  { key: 'checkins', table: 'checkins' },
+  { key: 'messages', table: 'messages' },
+  { key: 'workoutLogs', table: 'workout_logs' },
+  { key: 'nutritionLogs', table: 'nutrition_logs' },
+  { key: 'measurements', table: 'measurements' },
+  { key: 'performanceMetrics', table: 'performance_metrics' },
+  { key: 'progressPhotos', table: 'progress_photos' },
+  { key: 'notes', table: 'notes' },
+  { key: 'notifications', table: 'notifications' },
+  { key: 'templates', table: 'templates' },
+  { key: 'timelineEvents', table: 'timeline_events' }
+];
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,35 +39,197 @@ if (!fs.existsSync(DATA_DIR)) {
 class Database {
   constructor() {
     this.data = null;
-    this.init();
+    this.pool = null;
+    this._initPromise = null;
+    this._syncPromise = null;
+    this._pendingSync = false;
+    this.loadFromFile();
   }
 
-  init() {
+  loadFromFile() {
     try {
       if (fs.existsSync(DB_FILE)) {
         const raw = fs.readFileSync(DB_FILE, 'utf-8');
         this.data = JSON.parse(raw);
       } else {
-        console.log('Initializing fresh database with demo seed data...');
+        console.log('[Database] Initializing fresh database with demo seed data...');
         this.data = JSON.parse(JSON.stringify(initialData));
-        this.save(false);
+        this.saveToFile(false);
       }
     } catch (err) {
-      console.error('Error initializing database, resetting to seed:', err);
+      console.error('[Database] Error initializing database from file, resetting to seed:', err);
       this.data = JSON.parse(JSON.stringify(initialData));
-      this.save(false);
+      this.saveToFile(false);
+    }
+    this.ensureCollections();
+  }
+
+  ensureCollections() {
+    if (!this.data) this.data = {};
+    for (const { key } of COLLECTIONS) {
+      if (!Array.isArray(this.data[key])) {
+        this.data[key] = [];
+      }
     }
   }
 
-  save(markUpdated = true) {
+  async init() {
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = this._initInternal();
+    return this._initPromise;
+  }
+
+  async _initInternal() {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
+      console.log('[Database] DATABASE_URL not set. Using local file storage (server/data/db.json).');
+      return this.data;
+    }
+
+    try {
+      console.log('[Database] DATABASE_URL detected. Connecting to PostgreSQL (Supabase) with SSL enabled...');
+      this.pool = new Pool({
+        connectionString: databaseUrl,
+        ssl: { rejectUnauthorized: false }
+      });
+
+      const client = await this.pool.connect();
+      try {
+        console.log('[Database] Connected to PostgreSQL. Verifying tables...');
+        // 1. Create tables if missing (id TEXT PRIMARY KEY, data JSONB NOT NULL)
+        for (const { table } of COLLECTIONS) {
+          await client.query(`
+            CREATE TABLE IF NOT EXISTS "${table}" (
+              id TEXT PRIMARY KEY,
+              data JSONB NOT NULL
+            );
+          `);
+        }
+
+        // 2. Check if database is empty
+        let totalRows = 0;
+        for (const { table } of COLLECTIONS) {
+          const res = await client.query(`SELECT COUNT(*)::int AS count FROM "${table}"`);
+          totalRows += res.rows[0]?.count || 0;
+        }
+
+        if (totalRows === 0) {
+          console.log('[Database] PostgreSQL database is empty. Seeding initial data...');
+          let seedSource = initialData;
+          try {
+            if (fs.existsSync(DB_FILE)) {
+              const raw = fs.readFileSync(DB_FILE, 'utf-8');
+              const parsed = JSON.parse(raw);
+              if (parsed && Array.isArray(parsed.users) && parsed.users.length > 0) {
+                seedSource = parsed;
+              }
+            }
+          } catch (e) {}
+
+          for (const { key, table } of COLLECTIONS) {
+            const items = Array.isArray(seedSource[key]) ? seedSource[key] : [];
+            this.data[key] = [...items];
+            for (const item of items) {
+              const id = String(item.id || item._id);
+              await client.query(
+                `INSERT INTO "${table}" (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`,
+                [id, JSON.stringify(item)]
+              );
+            }
+          }
+          console.log('[Database] Successfully seeded PostgreSQL database.');
+        } else {
+          console.log('[Database] Loading collections from PostgreSQL...');
+          for (const { key, table } of COLLECTIONS) {
+            const res = await client.query(`SELECT id, data FROM "${table}"`);
+            this.data[key] = res.rows.map(r => r.data);
+          }
+          console.log('[Database] Loaded data from PostgreSQL into memory.');
+        }
+
+        this.ensureCollections();
+        this.saveToFile(false);
+      } finally {
+        client.release();
+      }
+    } catch (err) {
+      console.error('[Database] Failed to connect to PostgreSQL, falling back to local file storage:', err.message);
+      this.pool = null;
+    }
+
+    return this.data;
+  }
+
+  saveToFile(markUpdated = true) {
     try {
       if (markUpdated && this.data) {
         this.data.lastUpdatedAt = Date.now();
       }
       fs.writeFileSync(DB_FILE, JSON.stringify(this.data, null, 2), 'utf-8');
     } catch (err) {
-      console.error('Failed to write database file:', err);
+      console.error('[Database] Failed to write database file:', err);
     }
+  }
+
+  async save(markUpdated = true) {
+    this.saveToFile(markUpdated);
+    if (this.pool) {
+      try {
+        await this.persistToPostgres();
+      } catch (err) {
+        console.error('[Database] Failed to persist to Postgres:', err.message);
+      }
+    }
+  }
+
+  async persistToPostgres() {
+    if (!this.pool || !this.data) return;
+
+    if (this._syncPromise) {
+      this._pendingSync = true;
+      return this._syncPromise;
+    }
+
+    this._syncPromise = (async () => {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const { key, table } of COLLECTIONS) {
+          const items = Array.isArray(this.data[key]) ? this.data[key] : [];
+          if (items.length > 0) {
+            const ids = [];
+            for (const item of items) {
+              const id = String(item.id || item._id);
+              ids.push(id);
+              await client.query(
+                `INSERT INTO "${table}" (id, data) VALUES ($1, $2)
+                 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`,
+                [id, JSON.stringify(item)]
+              );
+            }
+            await client.query(
+              `DELETE FROM "${table}" WHERE NOT (id = ANY($1::text[]))`,
+              [ids]
+            );
+          } else {
+            await client.query(`DELETE FROM "${table}"`);
+          }
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('[Database] Postgres save transaction failed:', err.message);
+      } finally {
+        client.release();
+        this._syncPromise = null;
+        if (this._pendingSync) {
+          this._pendingSync = false;
+          this.persistToPostgres().catch(() => {});
+        }
+      }
+    })();
+
+    return this._syncPromise;
   }
 
   restoreSnapshot(snapshot) {

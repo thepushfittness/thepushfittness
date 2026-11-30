@@ -73,7 +73,7 @@ const loginLimiter = rateLimit({
 
 const isBcryptHash = (str) => typeof str === 'string' && /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(str);
 
-function migratePasswordsOnStartup() {
+async function migratePasswordsOnStartup() {
   let changed = false;
   const adminPasswordFromEnv = process.env.ADMIN_PASSWORD;
 
@@ -125,13 +125,10 @@ function migratePasswordsOnStartup() {
   }
 
   if (changed) {
-    db.save(false);
+    await db.save(false);
     console.log('[Security] Successfully migrated plaintext passwords to bcrypt hashes.');
   }
 }
-
-// Run password migration on server boot
-migratePasswordsOnStartup();
 
 function generateToken(user) {
   return jwt.sign(
@@ -961,6 +958,12 @@ if (fs.existsSync(DIST_PATH)) {
     next();
   });
 }
+
+// 1. Load from PostgreSQL (or local db.json fallback) before starting HTTP server
+await db.init();
+// 2. Migrate and sync passwords after db.init has finished
+await migratePasswordsOnStartup();
+await db.save(false);
 
 app.listen(PORT, () => {
   console.log(`PushFitness API Backend listening on http://localhost:${PORT}`);
