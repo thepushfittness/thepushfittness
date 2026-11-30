@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 import express from 'express';
 import cors from 'cors';
+import rateLimit from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import path from 'path';
@@ -15,10 +16,58 @@ const DIST_PATH = path.join(__dirname, '../dist');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET = process.env.JWT_SECRET || 'pushfitness_super_secure_jwt_secret_key_2026';
 
-app.use(cors());
+// 1. Require JWT_SECRET from environment with no fallback
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error('[FATAL] JWT_SECRET environment variable is missing. The server refuses to start.');
+  process.exit(1);
+}
+
+// Enable trust proxy behind reverse proxies (Render, AWS, Nginx) for accurate client IP detection
+app.set('trust proxy', 1);
+
+// 2. Restrict CORS to authorized domain only
+const allowedOrigins = [
+  'https://thepushfittness.com',
+  'https://www.thepushfittness.com',
+  ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()) : []),
+  ...(process.env.RENDER_EXTERNAL_URL ? [process.env.RENDER_EXTERNAL_URL] : [])
+];
+
+if (process.env.NODE_ENV !== 'production') {
+  allowedOrigins.push(
+    'http://localhost:5173',
+    'http://localhost:5000',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:5000'
+  );
+}
+
+app.use(cors({
+  origin: (origin, callback) => {
+    // Allow requests with no origin (e.g. server-to-server health checks, same-origin static frontend)
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('CORS violation: Access not allowed from this origin.'));
+  },
+  credentials: true
+}));
+
 app.use(express.json({ limit: '15mb' }));
+
+// 3. Rate limiter for /api/auth/login: max 10 attempts per 15 minutes per IP
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes window
+  max: 10, // 10 attempts per IP per window
+  standardHeaders: true, // Send standard RateLimit-* headers
+  legacyHeaders: false, // Disable legacy X-RateLimit-* headers
+  message: {
+    error: 'Too many login attempts from this IP. Please try again after 15 minutes.'
+  }
+});
 
 // --- Authentication Middleware & Data Isolation Guards ---
 
@@ -149,7 +198,7 @@ function enforceClientIsolation(getClientIdFromReq) {
 // --- Auth Endpoints ---
 
 // Login
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', loginLimiter, (req, res) => {
   const { email, username, identifier, password } = req.body;
   const loginIdentifier = email || username || identifier;
   const user = db.findUserByEmail(loginIdentifier);
